@@ -316,14 +316,32 @@ describe('検査の対象を揃える（resolveTarget）', () => {
 });
 
 describe('コメントの検査（ループ防止・鍵・知らせる文）', () => {
-  test('shouldSkipComment: github-actions[bot] だけ飛ばし、目印で始まる人のコメントは飛ばさない', () => {
-    expect(caller.shouldSkipComment({ body: '普通', author: 'github-actions[bot]' })).toBe(true);
+  test('shouldSkipComment: ボット（[bot] と skipActors）を飛ばし、目印で始まる人のコメントは飛ばさない', () => {
+    expect(caller.shouldSkipComment({ body: '普通', author: 'github-actions[bot]' }, config)).toBe(
+      true,
+    );
+    // CodeRabbit などのレビューの自動の要約は、差分の語（payload・bypass・*_TOKEN）をそのまま書くので誤検知になる
+    expect(caller.shouldSkipComment({ body: 'payload', author: 'coderabbitai[bot]' }, config)).toBe(
+      true,
+    );
+    expect(
+      caller.shouldSkipComment({ body: 'x', author: 'chatgpt-codex-connector[bot]' }, config),
+    ).toBe(true);
+    expect(
+      caller.shouldSkipComment(
+        { body: 'x', author: 'listed-actor' },
+        { ...config, skipActors: ['listed-actor'] },
+      ),
+    ).toBe(true);
     // 目印つきでも人が書いたものは検査する（飛ばすと検査を逃れる抜け道になる）
     expect(
-      caller.shouldSkipComment({ body: `${config.marker}:public-body\nok`, author: 'someone' }),
+      caller.shouldSkipComment(
+        { body: `${config.marker}:public-body\nok`, author: 'someone' },
+        config,
+      ),
     ).toBe(false);
-    expect(caller.shouldSkipComment({ body: '普通', author: 'someone' })).toBe(false);
-    expect(caller.shouldSkipComment({ body: null, author: null })).toBe(false);
+    expect(caller.shouldSkipComment({ body: '普通', author: 'someone' }, config)).toBe(false);
+    expect(caller.shouldSkipComment({ body: null, author: null }, config)).toBe(false);
   });
 
   test('commentKey: 種類と id から一意の鍵を作る', () => {
@@ -504,6 +522,14 @@ describe('長い行と検査の時間切れ', () => {
     }
   });
 
+  test('区切りの終わりにちょうど当たる長さ（1800字）の行は、余分な区切りを作らず1回だけ数える（境目）', () => {
+    const mail = join('someone', '@', 'example.com');
+    const line = `${'x'.repeat(1800 - mail.length - 1)} ${mail}`;
+    expect(line).toHaveLength(1800);
+    const r = caller.runPublicCheck(line);
+    expect(r.hits).toEqual([{ rule: 'メールアドレス', line: 1, count: 1 }]);
+  });
+
   test('長い行が無ければ本文をそのまま本体に渡す（結果は本体と同じ）', () => {
     const text = `ふつう\n${join('someone', '@', 'example.com')}\n`;
     expect(caller.runPublicCheck(text).hits).toEqual(direct(text).hits);
@@ -582,6 +608,15 @@ describe('時間切れ・出力・行番号の上限', () => {
       expect(report).not.toContain('削除して');
       expect(report).not.toContain('編集して');
     }
+  });
+
+  test('行番号がちょうど50行なら全部並べ、「ほか」は付けない（境目）', () => {
+    const lines = Array.from({ length: 50 }, (_, i) => join('a', String(i), '@', 'example.com'));
+    const r = caller.runPublicCheck(lines.join('\n'));
+    const report = caller.formatReport('public', r, config, 'public-body');
+    const row = report.split('\n').find((l) => l.startsWith('- メールアドレス'));
+    expect(row).toContain(`${Array.from({ length: 50 }, (_, i) => i + 1).join('・')}行目`);
+    expect(row).not.toContain('ほか');
   });
 
   test('1つの規則の行番号が多いときは、先頭の50行だけ並べて残りは数にする', () => {
@@ -1048,6 +1083,7 @@ describe('中継（workflow_run）と総ざらい', () => {
     run = {},
     artifacts = [artifact],
     prs = {},
+    getError = null,
     ...rest
   } = {}) {
     const rel = { download: 0, listArtifacts: [], get: [] };
@@ -1056,6 +1092,7 @@ describe('中継（workflow_run）と総ざらい', () => {
       pulls: {
         get: async (p) => {
           rel.get.push(p.pull_number);
+          if (getError) throw getError;
           const v = prs[p.pull_number];
           if (!v) throw Object.assign(new Error('Not Found'), { status: 404 });
           return { data: v };
@@ -1132,6 +1169,23 @@ describe('中継（workflow_run）と総ざらい', () => {
         state: 'all',
         head: 'forker:feature',
       });
+    });
+
+    // 404 以外の失敗（GitHub 側の障害・二次レート制限）を「PR が無い」と同じに扱うと、
+    // 中継の PR を見落としたまま緑で終わる。投げ直して実行を赤にする
+    test.each([
+      ['500', Object.assign(new Error('Server Error'), { status: 500 })],
+      [
+        '二次レート制限の 403',
+        Object.assign(new Error('You have exceeded a secondary rate limit'), { status: 403 }),
+      ],
+    ])('番号の PR を取りに行って %s が返ったら、投げ直して何も書かない', async (_, err) => {
+      const f = relayFakes({
+        getError: err,
+        lists: { 'reviewComments:9': [rc(21, email)], pulls: [pr(9)] },
+      });
+      await expect(go(f)).rejects.toBe(err);
+      expect(writes(f)).toBe(0);
     });
 
     test('番号の PR の head が実行と一致しなければ、その PR には何もしない', async () => {
@@ -2039,6 +2093,15 @@ describe('中継（workflow_run）と総ざらい', () => {
       expect(created(f)).toEqual(['public-comment-review_comment-61']);
     });
 
+    test('閉じた PR の updated_at が窓の端（ちょうど3時間前）なら対象にする（境目）', async () => {
+      const f = fakes({ lists: { 'pulls:closed': [closedPr(6, 3), closedPr(7, 3.01)] } });
+      await runSweep(f);
+      const swept = f.calls.paginated
+        .filter((c) => c.key === 'reviews')
+        .map((c) => c.params.pull_number);
+      expect(swept).toEqual([6]);
+    });
+
     test('窓の中だけなら打ち切らない（次のページも取る）', async () => {
       const f = fakes({ lists: { 'pulls:closed': [closedPr(6, 1), closedPr(7, 2)] } });
       await runSweep(f);
@@ -2169,5 +2232,30 @@ describe('中継（workflow_run）と総ざらい', () => {
       });
       expect(writes(f)).toBe(0);
     });
+  });
+});
+
+// 中継の経路は、workflow の名前・artifact の名前・ファイルの path が caller の定数とずれると、
+// 失敗もせずに止まる（受け側の workflow_run が起きない、または artifact を見つけられない）。
+describe('中継の設定と caller の定数が一致する', () => {
+  const root = path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+  const relayYml = readFileSync(path.join(root, caller.RELAY_WORKFLOW_PATH), 'utf8');
+  const checksYml = readFileSync(path.join(root, '.github/workflows/text-checks.yml'), 'utf8');
+
+  test('受け側の workflows: は中継の name: を指す', () => {
+    const relayName = relayYml.match(/^name: (.+)$/m)?.[1];
+    expect(relayName).toBe('Text Checks Relay');
+    expect(checksYml).toContain(`workflows: [${relayName}]`);
+  });
+
+  test('artifact の名前とファイル名は caller の RELAY_ARTIFACT・RELAY_FILE と同じ', () => {
+    expect(relayYml).toMatch(new RegExp(`^\\s+name: ${caller.RELAY_ARTIFACT}$`, 'm'));
+    expect(relayYml).toMatch(new RegExp(`^\\s+path: relay/${caller.RELAY_FILE}$`, 'm'));
+    expect(relayYml).toContain(`> relay/${caller.RELAY_FILE}`);
+  });
+
+  test('中継が起きるイベントは caller が受け付けるものと同じ', () => {
+    for (const event of ['pull_request_review', 'pull_request_review_comment'])
+      expect(relayYml).toMatch(new RegExp(`^  ${event}:$`, 'm'));
   });
 });

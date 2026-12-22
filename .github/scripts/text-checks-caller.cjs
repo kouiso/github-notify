@@ -77,9 +77,10 @@ function commentKey(comment) {
 }
 
 // 目印で始まる本文までは飛ばさない。人が目印つきの本文を書くだけで検査を逃れられてしまうため、飛ばすのは作者で決める。
-// GITHUB_TOKEN のコメントはもともとワークフローを起動しないが、念のため Actions のボットは見ない。
-function shouldSkipComment({ author }) {
-  return author === NOTICE_AUTHOR;
+// ボット（Actions・CodeRabbit・Codex など）の投稿は見ない。レビューの自動の要約は差分の語をそのまま書くので、
+// 実際の投稿で NG になった9件のうち7件がボットの誤検知だった（#103 のレビュー）。人の投稿は今までどおり全部見る。
+function shouldSkipComment({ author }, config) {
+  return author === NOTICE_AUTHOR || isBotActor(author, config);
 }
 
 // レート制限は待てば直る一時的な失敗で、黙って警告にすると知らせが抜けたまま気づけない。
@@ -448,9 +449,9 @@ async function processTarget({
 }) {
   const { owner, repo } = context.repo;
 
-  // Actions のボットのコメントは見ない。一覧を取る前に抜けて、無駄な API 呼び出しも避ける。
-  if (target.comment && shouldSkipComment(target)) {
-    core.info('Actions のボットのコメントなので検査しません。');
+  // ボットのコメントは見ない。一覧を取る前に抜けて、無駄な API 呼び出しも避ける。
+  if (target.comment && shouldSkipComment(target, config)) {
+    core.info('ボットのコメントなので検査しません。');
     return;
   }
 
@@ -650,7 +651,7 @@ async function sweepPull(args, number, { rotate = false } = {}) {
   for (const [i, target] of sources.entries()) {
     // 時間切れで途中までのときは、確認していない分の知らせを「元が無い」と誤って消さないよう、片づけもしない。
     if (pastDeadline(args)) return { failures, left: sources.length - i };
-    if (shouldSkipComment(target)) continue;
+    if (shouldSkipComment(target, config)) continue;
     failures.push(...(await checkComment(env, target, false, { recheck: true })));
   }
 
@@ -860,6 +861,7 @@ module.exports = {
   NOTICE_AUTHOR,
   RELAY_ARTIFACT,
   RELAY_FILE,
+  RELAY_WORKFLOW_PATH,
   findNotices,
   parseRelayPayload,
   unzipRelay,
