@@ -382,7 +382,7 @@ async function checkComment(env, { body, comment }, deleted, { recheck = false }
     env.core.info('コメントが削除されたので、検査せず知らせだけ整理しました。');
     return [];
   }
-  let pub = runPublicCheck(body, { extraFile: env.extraFile });
+  let pub = runPublicCheck(body, { extraFile: env.extraFile, timeoutMs: env.cliTimeoutMs });
   const notices = findNotices(env.existing, env.config, key);
   const reportOf = (result) =>
     formatReport('public', result, env.config, key, comment.url, comment.type);
@@ -397,7 +397,7 @@ async function checkComment(env, { body, comment }, deleted, { recheck = false }
       return [];
     }
     if (fresh.body !== (body ?? null))
-      pub = runPublicCheck(fresh.body, { extraFile: env.extraFile });
+      pub = runPublicCheck(fresh.body, { extraFile: env.extraFile, timeoutMs: env.cliTimeoutMs });
   }
   if (pub.ok) {
     await deleteAllNotices(env, key);
@@ -438,22 +438,15 @@ async function checkBody(env, { body, author, kind, labels, draft }) {
 }
 
 // issues / pull_request_target / issue_comment の1件分。deleted はコメントが消えたことを表す。
-async function processTarget({
-  github,
-  context,
-  core,
-  config,
-  extraFile,
-  target,
-  deleted = false,
-}) {
-  const { owner, repo } = context.repo;
+async function processTarget(input) {
+  const { github, context, core, config, extraFile, target, deleted = false } = input;
 
-  // ボットのコメントは見ない。一覧を取る前に抜けて、無駄な API 呼び出しも避ける。
-  if (target.comment && shouldSkipComment(target, config)) {
-    core.info('ボットのコメントなので検査しません。');
+  // 知らせを書く Actions のボット自身のコメントは、一覧を取る前に抜けて無駄な API 呼び出しを避ける。
+  if (target.comment && target.author === NOTICE_AUTHOR) {
+    core.info('Actions のボットのコメントなので検査しません。');
     return;
   }
+  const { owner, repo } = context.repo;
 
   const existing = await github.paginate(github.rest.issues.listComments, {
     owner,
@@ -461,7 +454,23 @@ async function processTarget({
     issue_number: target.number,
     per_page: 100,
   });
-  const env = { github, context, core, config, extraFile, existing, number: target.number };
+  const env = {
+    github,
+    context,
+    core,
+    config,
+    extraFile,
+    existing,
+    number: target.number,
+    cliTimeoutMs: input.cliTimeoutMs,
+  };
+
+  // ほかのボットのコメントは見ない。ただし作者を後から対象外にした時に、前に付けた知らせが残らないよう片づける。
+  if (target.comment && shouldSkipComment(target, config)) {
+    await deleteAllNotices(env, commentKey(target.comment));
+    core.info('ボットのコメントなので検査しません。');
+    return;
+  }
 
   const failures = target.comment
     ? await checkComment(env, target, deleted)
@@ -629,7 +638,16 @@ async function sweepPull(args, number, { rotate = false } = {}) {
   const existing = await list(github.rest.issues.listComments, { issue_number: number });
   const reviews = await list(github.rest.pulls.listReviews, { pull_number: number });
   const reviewComments = await list(github.rest.pulls.listReviewComments, { pull_number: number });
-  const env = { github, context, core, config, extraFile, existing, number };
+  const env = {
+    github,
+    context,
+    core,
+    config,
+    extraFile,
+    existing,
+    number,
+    cliTimeoutMs: args.cliTimeoutMs,
+  };
 
   // 新しい投稿から検査する。中継では、起こした投稿はこの並びの先頭付近にあるので、そのまま新しい順にする。
   // 毎時の総ざらいだけは、残りを毎時ずらして、時間切れでも古い投稿がいつまでも後回しにならないようにする。
@@ -651,7 +669,11 @@ async function sweepPull(args, number, { rotate = false } = {}) {
   for (const [i, target] of sources.entries()) {
     // 時間切れで途中までのときは、確認していない分の知らせを「元が無い」と誤って消さないよう、片づけもしない。
     if (pastDeadline(args)) return { failures, left: sources.length - i };
-    if (shouldSkipComment(target, config)) continue;
+    if (shouldSkipComment(target, config)) {
+      // 作者を後から対象外にした時に、前に付けた知らせを残さない
+      await deleteAllNotices(env, commentKey(target.comment));
+      continue;
+    }
     failures.push(...(await checkComment(env, target, false, { recheck: true })));
   }
 
@@ -680,10 +702,14 @@ async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
   const errored = [];
   const unchecked = [];
   const cleanup = [];
+  const timedOutPrs = [];
 
   // 例外にはせず、見たところまでの結果は残して実行を落とす。放っておくと見えないので、毎時の総ざらいでも落とす。
   const summarize = (note) => {
     const messages = failOnNg ? [...ng] : [];
+    // 検査の時間切れは未確認と同じなので、NG を警告にとどめる総ざらいでも落とす
+    if (!failOnNg && timedOutPrs.length > 0)
+      messages.push(`検査が時間内に終わらなかった PR: ${timedOutPrs.join(', ')}`);
     if (errored.length > 0) messages.push(`総ざらいに失敗した PR: ${errored.join(', ')}`);
     if (unchecked.length > 0) messages.push(`時間切れのため未確認の PR: ${unchecked.join(', ')}`);
     if (cleanup.length > 0) messages.push(`片づけが途中の PR: ${cleanup.join(', ')}`);
@@ -707,6 +733,7 @@ async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
         cleanup.push(`#${number}`);
       }
       if (failures.length === 0) continue;
+      if (failures.some((f) => f.includes(TIMEOUT_RULE))) timedOutPrs.push(`#${number}`);
       core.warning(`PR #${number}: ${failures.join(' / ')}`);
       ng.push(`PR #${number}: ${failures.join(' / ')}`);
     } catch (err) {

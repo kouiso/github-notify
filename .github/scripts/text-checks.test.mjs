@@ -878,6 +878,14 @@ describe('run: コメントの検査', () => {
     expect(f.logs.failed).toHaveLength(0);
   });
 
+  test('ほかのボットのコメントは検査せず、前に付けた知らせだけ片づける', async () => {
+    const f = fakes({ comments: [noticeOf(3, 'public-comment-issue_comment-11')] });
+    await exec(f, commentEvent(email, { login: 'coderabbitai[bot]', action: 'edited' }));
+    expect(f.calls.delete.map((c) => c.comment_id)).toEqual([3]);
+    expect(f.calls.create).toHaveLength(0);
+    expect(f.logs.failed).toHaveLength(0);
+  });
+
   test('目印で始まる人のコメントも検査する（抜け道にしない）', async () => {
     const f = fakes();
     await exec(f, commentEvent(`${config.marker}:public-body\n${email}`));
@@ -2067,6 +2075,36 @@ describe('中継（workflow_run）と総ざらい', () => {
         clock: ALIGNED_CLOCK,
       });
 
+    test('総ざらいでは、ほかのボットの投稿を検査せず、前に付けた知らせを片づける', async () => {
+      const f = fakes({
+        comments: [noticeOf(4, 'public-comment-review_comment-31')],
+        lists: {
+          'pulls:open': [pr(3)],
+          'reviewComments:3': [rc(31, email, { user: { login: 'coderabbitai[bot]' } })],
+        },
+      });
+      await runSweep(f);
+      expect(f.calls.delete.map((c) => c.comment_id)).toEqual([4]);
+      expect(f.calls.create).toHaveLength(0);
+    });
+
+    test('総ざらいで検査が時間切れになったら、NG を警告にとどめる時でも実行を落とす', async () => {
+      const f = fakes({
+        lists: { 'pulls:open': [pr(3)], 'reviewComments:3': [rc(31, 'ふつうの文')] },
+      });
+      await caller.run({
+        github: f.github,
+        context: ctx('schedule', {}),
+        core: f.core,
+        config,
+        extraFile: null,
+        clock: ALIGNED_CLOCK,
+        cliTimeoutMs: 1,
+      });
+      expect(f.logs.failed).toHaveLength(1);
+      expect(f.logs.failed[0]).toContain('検査が時間内に終わらなかった PR: #3');
+    });
+
     test('最近閉じた PR も総ざらいし、窓より古いものは打ち切って対象にしない', async () => {
       const f = fakes({
         lists: {
@@ -2238,9 +2276,8 @@ describe('中継（workflow_run）と総ざらい', () => {
 // 中継の経路は、workflow の名前・artifact の名前・ファイルの path が caller の定数とずれると、
 // 失敗もせずに止まる（受け側の workflow_run が起きない、または artifact を見つけられない）。
 describe('中継の設定と caller の定数が一致する', () => {
-  const root = path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..');
-  const relayYml = readFileSync(path.join(root, caller.RELAY_WORKFLOW_PATH), 'utf8');
-  const checksYml = readFileSync(path.join(root, '.github/workflows/text-checks.yml'), 'utf8');
+  const relayYml = readFileSync(path.join(ROOT, caller.RELAY_WORKFLOW_PATH), 'utf8');
+  const checksYml = readFileSync(path.join(ROOT, '.github/workflows/text-checks.yml'), 'utf8');
 
   test('受け側の workflows: は中継の name: を指す', () => {
     const relayName = relayYml.match(/^name: (.+)$/m)?.[1];
