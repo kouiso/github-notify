@@ -5,6 +5,7 @@
 // workflow 側は run() を呼ぶだけにして、分岐をテストできる形でここに集める。
 // レビュー系（行コメント・レビュー本文）は fork の PR だと起こしたイベントも中継の中身も信用できないので、
 // 中継は「どの PR か」のヒントにだけ使い、その PR のレビューとレビューコメントを全部取り直して検査する（定期の総ざらいも同じ処理）。
+// PR の本文も同じ理由で中継を通し、PR を取り直して今の本文を検査する（pull_request_target は公開リポでは既定で遮断される）。
 // 当たった文字そのものや追加の禁止語は、知らせる文にもログにも出さない（本体も規則名だけを返す）。
 // 長い行は区切って検査するので、区切りの切れ目でできた断片が元の行に無い形に当たることがある（誤検知側なので受け入れる）。
 const { spawnSync } = require('node:child_process');
@@ -17,7 +18,7 @@ const CHECKS_DIR = path.join(__dirname, 'text-checks');
 const HEADINGS_CONFIG = path.join(__dirname, '..', 'text-checks.headings.json');
 // 知らせのコメントを書くのは Actions の GITHUB_TOKEN だけ。別の作者のコメントは同じ目印があっても自分のものとして扱わない。
 const NOTICE_AUTHOR = 'github-actions[bot]';
-// fork の PR のレビュー系イベントは中継ワークフローが artifact で PR の番号だけ渡す（text-checks-review-relay.yml）。
+// PR の本文とレビュー系のイベントは、中継ワークフローが artifact で PR の番号だけ渡す（text-checks-review-relay.yml）。
 const RELAY_ARTIFACT = 'text-checks-relay';
 const RELAY_FILE = 'relay.json';
 const RELAY_MAX_BYTES = 4096;
@@ -41,16 +42,6 @@ function resolveTarget(eventName, payload) {
         kind: 'issue',
         labels: labelsOf(payload.issue),
         draft: false,
-        comment: null,
-      };
-    case 'pull_request_target':
-      return {
-        number: payload.pull_request.number,
-        body: payload.pull_request.body ?? null,
-        author: loginOf(payload.pull_request),
-        kind: 'pull_request',
-        labels: [],
-        draft: Boolean(payload.pull_request.draft),
         comment: null,
       };
     case 'issue_comment': {
@@ -257,7 +248,11 @@ function runFormatCheck(
   const args = ['--kind', kind, ...(configFile ? ['--config', configFile] : [])];
   const r = runCli('format_check.py', args, text || '', null, timeoutMs);
   if (timedOut(r))
-    return { ok: false, problems: ['検査が時間内に終わりませんでした。目視で確認してください'] };
+    return {
+      ok: false,
+      problems: ['検査が時間内に終わりませんでした。目視で確認してください'],
+      timedOut: true,
+    };
   if (r.status !== 0 && r.status !== 1) throw cliFailure('format_check.py', r);
   const data = JSON.parse(r.stdout);
   return { ok: data.ok, problems: data.problems };
@@ -414,9 +409,9 @@ function publicFailure(pub) {
 }
 
 // 書き方チェックはコメントには掛けず本文だけ。直ったときは同じ知らせを OK に更新する。
-async function checkBody(env, { body, author, kind, labels, draft }) {
+async function checkBody(env, { body, author, kind, labels, draft, publicOnly = false }) {
   const failures = [];
-  const pub = runPublicCheck(body, { extraFile: env.extraFile });
+  const pub = runPublicCheck(body, { extraFile: env.extraFile, timeoutMs: env.cliTimeoutMs });
   await upsertNotice(
     env,
     'public-body',
@@ -424,6 +419,7 @@ async function checkBody(env, { body, author, kind, labels, draft }) {
     pub.ok,
   );
   if (!pub.ok) failures.push(publicFailure(pub));
+  if (publicOnly) return failures;
 
   if (shouldSkipFormat({ kind, author, labels, draft }, env.config)) {
     // 対象外でも upsert は通す。対象になる前の指摘コメントが残り続けるのを防ぐため
@@ -431,13 +427,19 @@ async function checkBody(env, { body, author, kind, labels, draft }) {
     await upsertNotice(env, 'format', skipped, true);
     return failures;
   }
-  const fmt = runFormatCheck(body, kind === 'issue' ? 'issue' : 'pr');
+  const fmt = runFormatCheck(body, kind === 'issue' ? 'issue' : 'pr', {
+    timeoutMs: env.cliTimeoutMs,
+  });
   await upsertNotice(env, 'format', formatReport('format', fmt, env.config), fmt.ok);
-  if (!fmt.ok) failures.push(`書き方チェック: ${fmt.problems.length}件不足`);
+  // 時間切れは未確認と同じなので、総ざらいが NG と区別して落とせる文にする
+  if (!fmt.ok)
+    failures.push(
+      `書き方チェック: ${fmt.timedOut ? TIMEOUT_RULE : `${fmt.problems.length}件不足`}`,
+    );
   return failures;
 }
 
-// issues / pull_request_target / issue_comment の1件分。deleted はコメントが消えたことを表す。
+// issues / issue_comment の1件分。deleted はコメントが消えたことを表す。
 async function processTarget(input) {
   const { github, context, core, config, extraFile, target, deleted = false } = input;
 
@@ -598,7 +600,11 @@ async function findPullsForRun(args) {
 }
 
 const RELAY_WORKFLOW_PATH = '.github/workflows/text-checks-review-relay.yml';
-const RELAY_EVENTS = new Set(['pull_request_review', 'pull_request_review_comment']);
+const RELAY_EVENTS = new Set([
+  'pull_request',
+  'pull_request_review',
+  'pull_request_review_comment',
+]);
 // 閉じた PR にも後からレビューが付く。総ざらいは毎時なので、1回飛んだり遅れたりしても穴が開かないよう、周期より広い3時間に取る。
 const CLOSED_WINDOW_MS = 3 * 60 * 60 * 1000;
 
@@ -628,16 +634,51 @@ async function sourceIsGone(env, number, type, id) {
   return (await fetchSource(env, number, type, id)).gone;
 }
 
+// 中継の中身や一覧の本文は古いことがあるので、取り直した PR の今の状態を検査する。
+async function checkPullBody(env, { sweep, closedSince }) {
+  const { owner, repo } = env.context.repo;
+  const { data: pr } = await env.github.rest.pulls.get({ owner, repo, pull_number: env.number });
+  const closed = sweep && pr.state !== 'open';
+  // 中継が承認される前に閉じた PR の公開内容を取りこぼさないよう、閉じて間もないものは見る。
+  // それより古いものまで見ると、マージ済みの PR に新しい知らせが付いてしまう。
+  if (closed && !(Date.parse(pr.closed_at) >= closedSince)) return [];
+  return checkBody(env, {
+    body: pr.body ?? null,
+    author: pr.user?.login ?? null,
+    kind: 'pull_request',
+    labels: [],
+    draft: Boolean(pr.draft),
+    // 閉じた PR の書き方は今さら直す意味が薄いので、公開内容だけにする
+    publicOnly: closed,
+  });
+}
+
+// 本文の中継では失敗をそのまま投げる。総ざらいでは本文の失敗を記録して、レビューの検査へ進む。
+async function bodyFailures(args, env, scope, onBodyError) {
+  if (scope === 'reviews') return [];
+  try {
+    return await checkPullBody(env, {
+      sweep: scope === 'all',
+      closedSince: args.clock() - CLOSED_WINDOW_MS,
+    });
+  } catch (err) {
+    if (scope === 'body' || isRateLimited(err)) throw err;
+    // 本文の失敗でレビューの検査まで止めると、そちらの NG を取りこぼす
+    env.core.warning(`PR #${env.number} の本文の検査に失敗しました: ${err.message}`);
+    onBodyError?.();
+    return [];
+  }
+}
+
 // PR のレビューとレビューコメントをすべて取り直して検査し、元が無くなった知らせを片づける。
 // 起こしたイベントの id を使わないので、中継の中身が偽でも、中継が動かなくても、本物の NG を取りこぼさない。
 // 返すのは NG の一覧。落とすかどうかは呼び出し側が決める。
-async function sweepPull(args, number, { rotate = false } = {}) {
+// scope は reviews（レビュー系の中継）・body（本文の中継）・all（定期の総ざらい。閉じて間もない PR の本文は公開内容だけ）。
+async function sweepPull(args, number, { rotate = false, scope = 'reviews', onBodyError } = {}) {
   const { github, context, core, config, extraFile } = args;
   const { owner, repo } = context.repo;
   const list = (fn, params) => github.paginate(fn, { owner, repo, ...params, per_page: 100 });
   const existing = await list(github.rest.issues.listComments, { issue_number: number });
-  const reviews = await list(github.rest.pulls.listReviews, { pull_number: number });
-  const reviewComments = await list(github.rest.pulls.listReviewComments, { pull_number: number });
   const env = {
     github,
     context,
@@ -648,6 +689,10 @@ async function sweepPull(args, number, { rotate = false } = {}) {
     number,
     cliTimeoutMs: args.cliTimeoutMs,
   };
+  const failures = await bodyFailures(args, env, scope, onBodyError);
+  if (scope === 'body') return { failures, left: 0, cleanupCut: false };
+  const reviews = await list(github.rest.pulls.listReviews, { pull_number: number });
+  const reviewComments = await list(github.rest.pulls.listReviewComments, { pull_number: number });
 
   // 新しい投稿から検査する。中継では、起こした投稿はこの並びの先頭付近にあるので、そのまま新しい順にする。
   // 毎時の総ざらいだけは、残りを毎時ずらして、時間切れでも古い投稿がいつまでも後回しにならないようにする。
@@ -665,7 +710,6 @@ async function sweepPull(args, number, { rotate = false } = {}) {
     comment: { id: x.id, url: x.html_url, type },
   }));
 
-  const failures = [];
   for (const [i, target] of sources.entries()) {
     // 時間切れで途中までのときは、確認していない分の知らせを「元が無い」と誤って消さないよう、片づけもしない。
     if (pastDeadline(args)) return { failures, left: sources.length - i };
@@ -696,10 +740,11 @@ async function sweepPull(args, number, { rotate = false } = {}) {
 // 1つの PR の失敗で残りを止めない。失敗した PR は最後にまとめて落とす。レート制限だけは続けても無駄なのですぐ投げる。
 // NG で実行まで落とすのは、起こした本人の投稿の結果を知らせたいとき（中継）だけ。毎時の総ざらいは同じ NG が直るまで毎回見つかるので、NG は警告にとどめる。
 // ただし時間切れと失敗は、見えないまま残らないよう毎時の総ざらいでも落とす。
-async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
+async function sweepEach(args, numbers, { failOnNg, rotate = false, scope }) {
   const { core } = args;
   const ng = [];
-  const errored = [];
+  // 本文とレビューの両方で失敗しても、番号は1回だけ並べる
+  const errored = new Set();
   const unchecked = [];
   const cleanup = [];
   const timedOutPrs = [];
@@ -710,7 +755,7 @@ async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
     // 検査の時間切れは未確認と同じなので、NG を警告にとどめる総ざらいでも落とす
     if (!failOnNg && timedOutPrs.length > 0)
       messages.push(`検査が時間内に終わらなかった PR: ${timedOutPrs.join(', ')}`);
-    if (errored.length > 0) messages.push(`総ざらいに失敗した PR: ${errored.join(', ')}`);
+    if (errored.size > 0) messages.push(`総ざらいに失敗した PR: ${[...errored].join(', ')}`);
     if (unchecked.length > 0) messages.push(`時間切れのため未確認の PR: ${unchecked.join(', ')}`);
     if (cleanup.length > 0) messages.push(`片づけが途中の PR: ${cleanup.join(', ')}`);
     if (note) messages.push(note);
@@ -723,7 +768,11 @@ async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
       break;
     }
     try {
-      const { failures, left, cleanupCut } = await sweepPull(args, number, { rotate });
+      const { failures, left, cleanupCut } = await sweepPull(args, number, {
+        rotate,
+        scope,
+        onBodyError: () => errored.add(`#${number}`),
+      });
       if (left > 0) {
         core.warning(`PR #${number}: 時間切れで残り ${left} 件のコメントが未確認です。`);
         unchecked.push(`#${number}（途中まで）`);
@@ -744,13 +793,13 @@ async function sweepEach(args, numbers, { failOnNg, rotate = false }) {
         throw err;
       }
       core.warning(`PR #${number} の総ざらいに失敗しました: ${err.message}`);
-      errored.push(`#${number}`);
+      errored.add(`#${number}`);
     }
   }
   summarize();
 }
 
-// fork の PR のレビュー系イベント用。既定ブランチのコードと書き込み権限で動き、中継の実行が成功したかどうかは見ない。
+// PR の本文と、fork の PR のレビュー系イベント用。既定ブランチのコードと書き込み権限で動き、中継の実行が成功したかどうかは見ない。
 // 起こした本人の投稿の結果なので、NG なら他のイベントと同じく落とす。
 async function runRelay(args) {
   const run = args.context.payload.workflow_run;
@@ -768,7 +817,8 @@ async function runRelay(args) {
     args.core.info('対応する PR が見つからないので何もしません。');
     return;
   }
-  await sweepEach(args, numbers, { failOnNg: true });
+  const scope = run.event === 'pull_request' ? 'body' : 'reviews';
+  await sweepEach(args, numbers, { failOnNg: true, scope });
 }
 
 // 時間切れで打ち切られても同じ末尾の PR がいつも未確認にならないよう、毎時、番号をハッシュで並べ替える。
@@ -835,7 +885,7 @@ async function runSweepAll(args) {
   const dropped = parsed.length - parsed.filter(Boolean).length;
   const all = [...new Set([...open, ...closed].map((pr) => pr.number).concat([...fromComments]))];
   const numbers = sweepOrder(all, Math.floor(args.clock() / 3_600_000));
-  await sweepEach(args, numbers, { failOnNg: false, rotate: true });
+  await sweepEach(args, numbers, { failOnNg: false, rotate: true, scope: 'all' });
   args.core.info(
     `PR ${numbers.length} 件（開いた ${open.length} 件、最近閉じた ${closed.length} 件、最近更新のレビューコメントから ${fromComments.size} 件）を総ざらいしました。`,
   );
@@ -889,6 +939,7 @@ module.exports = {
   RELAY_ARTIFACT,
   RELAY_FILE,
   RELAY_WORKFLOW_PATH,
+  RELAY_EVENTS,
   findNotices,
   parseRelayPayload,
   unzipRelay,

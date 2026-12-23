@@ -1,10 +1,14 @@
 name: Text Checks Relay
 
-# fork の PR のレビュー系イベントは token が読み取り専用・secret なしで、workflow 定義も PR 側のものが使われる。
+# PR の本文の編集と、レビュー系のイベントを text-checks.yml へ中継する。
+# 本文もここを通すのは、pull_request_target が公開リポでは既定で遮断され、起動に失敗するため。
+# fork の PR のこれらのイベントは token が読み取り専用・secret なしで、workflow 定義も PR 側のものが使われる。
 # そのためここでは検査せず、PR の番号だけを artifact で text-checks.yml（workflow_run、既定ブランチ・書き込み権限）へ渡す。
 # PR の作者はこのファイルを書き換えたり消したりできるので、受け取り側は番号を「どの PR か」のヒントにしか使わず、
-# 起こした実行の head と照らして確かめたうえで、その PR のレビューを全部取り直して検査する。
+# 起こした実行の head と照らして確かめたうえで、その PR の本文かレビューを取り直して検査する。
 on:
+  pull_request:
+    types: [opened, edited, reopened, ready_for_review]
   pull_request_review:
     types: [submitted, edited]
   pull_request_review_comment:
@@ -14,7 +18,7 @@ permissions: {}
 
 jobs:
   relay:
-    name: Relay review event
+    name: Relay PR event
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
