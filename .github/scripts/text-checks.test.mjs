@@ -254,18 +254,9 @@ describe('検査の対象を揃える（resolveTarget）', () => {
     });
   });
 
-  test('pull_request_target: draft を引き継ぎ、本文が null でも落ちない', () => {
-    const t = caller.resolveTarget('pull_request_target', {
-      pull_request: { number: 7, body: null, user: user('bob'), draft: true },
-    });
-    expect(t).toMatchObject({
-      number: 7,
-      body: null,
-      author: 'bob',
-      kind: 'pull_request',
-      draft: true,
-      comment: null,
-    });
+  test('PR 本文のイベントは中継から取り直して見るので、直接は扱わない', () => {
+    for (const eventName of ['pull_request', 'pull_request_target'])
+      expect(() => caller.resolveTarget(eventName, {})).toThrow('未対応のイベント');
   });
 
   test('issue_comment: issue 上のコメントは kind=issue、PR 上のコメントは kind=pull_request', () => {
@@ -687,6 +678,7 @@ function fakes({
     stopped: null,
     paginated: [],
     fetched: [],
+    got: [],
     create: [],
     update: [],
     delete: [],
@@ -701,6 +693,15 @@ function fakes({
     const hit = findListed(lists, type, id);
     if (hit) return { data: { body: hit.body } };
     throw Object.assign(new Error('Not Found'), { status: 404 });
+  };
+  // 指定が無ければ、一覧に載せた PR を返す。一覧に無い番号（レビューコメント経由で拾ったもの）は閉じた PR とする。
+  const getListed = async ({ pull_number }) => {
+    calls.got.push(pull_number);
+    const hit = Object.entries(lists)
+      .filter(([k]) => k === 'pulls' || k.startsWith('pulls:'))
+      .flatMap(([, v]) => v.pages?.flat() ?? v)
+      .find((x) => x.number === pull_number);
+    return { data: hit ?? { number: pull_number, state: 'closed' } };
   };
   const maybeFail = (name) => {
     if (failWith[name])
@@ -754,6 +755,7 @@ function fakes({
       },
       pulls: {
         list: listFn('pulls'),
+        get: getListed,
         listReviews: listFn('reviews'),
         listReviewComments: listFn('reviewComments'),
         listReviewCommentsForRepo: listFn('repoReviewComments'),
@@ -1060,7 +1062,18 @@ describe('中継（workflow_run）と総ざらい', () => {
   }
 
   const HEAD = { sha: 'sha-1', ref: 'feature', repo: { full_name: 'forker/r' } };
-  const pr = (number, head = HEAD, state = 'open') => ({ number, state, head });
+  // 開いた PR は総ざらいで本文も見るので、知らせが出ない本文を既定にする
+  const OK_BODY =
+    '## Issue リンク / Link to Issue\nCloses #99\n\n## 概要\n直した。\n\n## 見て欲しいポイント\n- 呼び出し側\n';
+  const pr = (number, head = HEAD, state = 'open', extra = {}) => ({
+    number,
+    state,
+    head,
+    body: OK_BODY,
+    user: { login: 'alice' },
+    draft: false,
+    ...extra,
+  });
   const RUN = {
     id: 77,
     conclusion: 'success',
@@ -1319,6 +1332,295 @@ describe('中継（workflow_run）と総ざらい', () => {
       });
       await go(f);
       expect(writes(f)).toBe(0);
+    });
+  });
+
+  describe('PR 本文（pull_request の中継）', () => {
+    const bodyRun = { event: 'pull_request' };
+    const bodyFakes = (body, extra = {}, rest = {}) =>
+      relayFakes({ run: bodyRun, prs: { 9: pr(9, HEAD, 'open', { body, ...extra }) }, ...rest });
+    const keys = (calls) => calls.map((c) => c.body.split('\n')[0].slice(config.marker.length + 1));
+
+    test('本文が NG なら知らせを作って落とし、レビューは走査しない', async () => {
+      const f = bodyFakes(email, {}, { lists: { 'reviewComments:9': [rc(21, email)] } });
+      await go(f);
+      expect(created(f)).toEqual(['public-body', 'format']);
+      expect(f.calls.create.map((c) => c.issue_number)).toEqual([9, 9]);
+      expect(f.logs.failed).toHaveLength(1);
+      expect(f.logs.failed[0]).toContain('PR #9');
+      expect(f.calls.paginated.map((c) => c.key)).not.toContain('reviews');
+      expect(f.calls.paginated.map((c) => c.key)).not.toContain('reviewComments');
+    });
+
+    test('直すと同じ知らせを OK に更新して緑になる', async () => {
+      const f = bodyFakes(
+        OK_BODY,
+        {},
+        {
+          comments: [noticeOf(1, 'public-body', '要確認'), noticeOf(2, 'format', '足りない')],
+        },
+      );
+      await go(f);
+      expect(f.calls.update.map((c) => c.comment_id)).toEqual([1, 2]);
+      expect(f.calls.update[0].body).toContain('公開内容チェック: OK');
+      expect(f.calls.update[1].body).toContain('書き方チェック: OK');
+      expect(f.calls.create).toHaveLength(0);
+      expect(f.logs.failed).toHaveLength(0);
+    });
+
+    test('見出しが足りない本文は赤、揃えると緑', async () => {
+      const red = bodyFakes('## 概要\n直した。\n');
+      await go(red);
+      expect(created(red)).toEqual(['format']);
+      expect(red.logs.failed[0]).toContain('書き方チェック');
+      const green = bodyFakes(OK_BODY, {}, { comments: [noticeOf(2, 'format', '足りない')] });
+      await go(green);
+      expect(keys(green.calls.update)).toEqual(['format']);
+      expect(green.logs.failed).toHaveLength(0);
+    });
+
+    test.each([
+      ['下書き', { draft: true }],
+      ['ボット', { user: { login: 'dependabot[bot]' } }],
+    ])('%s の PR は書き方を見ないが、公開内容は見る', async (_n, extra) => {
+      const f = bodyFakes(email, extra);
+      await go(f);
+      expect(created(f)).toEqual(['public-body']);
+      expect(f.logs.failed).toHaveLength(1);
+      expect(f.logs.failed[0]).not.toContain('書き方チェック');
+    });
+
+    test('下書きで本文が null でも落ちない', async () => {
+      const f = bodyFakes(null, { draft: true });
+      await go(f);
+      expect(writes(f)).toBe(0);
+      expect(f.logs.failed).toHaveLength(0);
+    });
+
+    test('見る本文は、一覧や中継の中身ではなく pulls.get で取り直した今のもの', async () => {
+      const f = relayFakes({
+        run: bodyRun,
+        json: '{oops',
+        prs: { 9: pr(9) },
+        lists: { pulls: [pr(9, HEAD, 'open', { body: email })] },
+      });
+      await go(f);
+      expect(f.rel.get).toEqual([9]);
+      expect(writes(f)).toBe(0);
+      expect(f.logs.failed).toHaveLength(0);
+    });
+
+    test('閉じた PR の本文も、sha が一致すれば見る', async () => {
+      const f = relayFakes({ run: bodyRun, prs: { 9: pr(9, HEAD, 'closed', { body: email }) } });
+      await go(f);
+      expect(created(f)).toContain('public-body');
+    });
+
+    test('head が一致しない PR の本文は見ない', async () => {
+      const other = { sha: 'zzz', ref: 'other', repo: { full_name: 'someone/r' } };
+      const f = relayFakes({ run: bodyRun, prs: { 9: pr(9, other, 'open', { body: email }) } });
+      await go(f);
+      expect(f.calls.list).toBe(1); // head で探す一覧だけ
+      expect(writes(f)).toBe(0);
+    });
+
+    test.each([
+      'pull_request_review',
+      'pull_request_review_comment',
+    ])('%s の中継では本文を見ない', async (event) => {
+      const f = relayFakes({ run: { event }, prs: { 9: pr(9, HEAD, 'open', { body: email }) } });
+      await go(f);
+      expect(writes(f)).toBe(0);
+      expect(f.logs.failed).toHaveLength(0);
+    });
+
+    test('1つの PR の取り直しに失敗しても、残りの PR の本文は見る', async () => {
+      const f = relayFakes({
+        run: bodyRun,
+        json: '{oops',
+        prs: { 10: pr(10, HEAD, 'open', { body: email }) },
+        lists: { pulls: [pr(9), pr(10)] },
+      });
+      await go(f);
+      expect(f.calls.create.map((c) => c.issue_number)).toEqual([10, 10]);
+      expect(f.logs.failed[0]).toContain('総ざらいに失敗した PR: #9');
+    });
+  });
+
+  describe('総ざらいの PR 本文', () => {
+    const sweep = (f, extra = {}) =>
+      caller.run({
+        github: f.github,
+        context: ctx('schedule', {}),
+        core: f.core,
+        config,
+        extraFile: null,
+        clock: ALIGNED_CLOCK,
+        ...extra,
+      });
+
+    test('開いた PR の本文はレビューより先に検査し、NG は警告にとどめる', async () => {
+      const f = fakes({
+        lists: {
+          'pulls:open': [pr(3, HEAD, 'open', { body: email })],
+          'reviews:3': [rv(31, email)],
+        },
+      });
+      await sweep(f);
+      expect(created(f)).toEqual(['public-body', 'format', 'public-comment-review-31']);
+      expect(f.logs.failed).toHaveLength(0);
+      expect(f.logs.warning.some((m) => m.includes('PR #3') && m.includes('書き方'))).toBe(true);
+    });
+
+    test('閉じた時刻が分からない PR の本文は検査せず、本文の知らせにも触らない', async () => {
+      const closed = pr(6, HEAD, 'closed', {
+        body: email,
+        updated_at: new Date(ALIGNED_NOW).toISOString(),
+      });
+      const f = fakes({
+        comments: [noticeOf(1, 'public-body'), noticeOf(2, 'format')],
+        lists: { 'pulls:closed': [closed] },
+      });
+      await sweep(f);
+      expect(f.calls.got).toEqual([6]);
+      expect(writes(f)).toBe(0);
+    });
+
+    test('開いているかは、一覧ではなく取り直した PR で決める', async () => {
+      const f = fakes({ lists: { 'pulls:open': [pr(3, HEAD, 'open', { body: email })] } });
+      f.github.rest.pulls.get = async () => ({ data: pr(3, HEAD, 'closed', { body: email }) });
+      await sweep(f);
+      expect(writes(f)).toBe(0);
+    });
+
+    test('1つの PR の取り直しに失敗しても、残りの PR は検査する', async () => {
+      const f = fakes({ lists: { 'pulls:open': [pr(3), pr(4, HEAD, 'open', { body: email })] } });
+      const get = f.github.rest.pulls.get;
+      f.github.rest.pulls.get = async (p) => {
+        if (p.pull_number === 3) throw Object.assign(new Error('boom'), { status: 500 });
+        return get(p);
+      };
+      await sweep(f);
+      expect(f.calls.create.map((c) => c.issue_number)).toEqual([4, 4]);
+      expect(f.logs.failed).toEqual(['総ざらいに失敗した PR: #3']);
+    });
+
+    // 書き方チェックだけを指定の動きに差し替え、公開内容チェックは本物のまま通す
+    async function withFormatCheck(command, fn) {
+      const real = spawnSync('which', ['python3'], { encoding: 'utf8' }).stdout.trim();
+      const bin = mkdtempSync(path.join(dir, 'bin-'));
+      writeFileSync(
+        path.join(bin, 'python3'),
+        `#!/bin/sh\ncase "$1" in *format_check.py) ${command} ;; esac\nexec ${real} "$@"\n`,
+        { mode: 0o755 },
+      );
+      const saved = process.env.PATH;
+      process.env.PATH = `${bin}${path.delimiter}${saved}`;
+      try {
+        await fn();
+      } finally {
+        process.env.PATH = saved;
+      }
+    }
+
+    test('書き方チェックだけが時間切れでも、総ざらいを落とす', async () => {
+      await withFormatCheck('exec sleep 30', async () => {
+        const f = fakes({ lists: { 'pulls:open': [pr(3)] } });
+        await sweep(f, { cliTimeoutMs: 3000 });
+        expect(created(f)).toEqual(['format']);
+        expect(f.logs.failed).toEqual(['検査が時間内に終わらなかった PR: #3']);
+      });
+    });
+
+    const WINDOW = 3 * 60 * 60 * 1000;
+    const closedAgo = (ms) =>
+      pr(6, HEAD, 'closed', {
+        body: email,
+        updated_at: new Date(ALIGNED_NOW).toISOString(),
+        closed_at: new Date(ALIGNED_NOW - ms).toISOString(),
+      });
+
+    test.each([
+      ['窓の中', WINDOW - 1000],
+      ['窓の端（ちょうど3時間前）', WINDOW],
+    ])('閉じたのが%sなら、公開内容だけ検査し、書き方の知らせは残す', async (_n, ago) => {
+      const f = fakes({
+        comments: [noticeOf(2, 'format', '足りない')],
+        lists: { 'pulls:closed': [closedAgo(ago)] },
+      });
+      await sweep(f);
+      expect(created(f)).toEqual(['public-body']);
+      expect(f.calls.update).toHaveLength(0);
+      expect(f.calls.delete).toHaveLength(0);
+      expect(f.logs.failed).toHaveLength(0);
+      expect(f.logs.warning.some((m) => m.includes('PR #6'))).toBe(true);
+    });
+
+    test('窓より前に閉じた PR の本文は検査しない', async () => {
+      const f = fakes({ lists: { 'pulls:closed': [closedAgo(WINDOW + 1000)] } });
+      await sweep(f);
+      expect(f.calls.got).toEqual([6]);
+      expect(writes(f)).toBe(0);
+    });
+
+    const failingGet = (f, err) => {
+      f.github.rest.pulls.get = async () => {
+        throw err;
+      };
+    };
+    const serverError = () => Object.assign(new Error('boom'), { status: 502 });
+
+    test('本文の取り直しに失敗しても、その PR のレビューは検査・片づけをして、最後に失敗として落とす', async () => {
+      const f = fakes({
+        comments: [noticeOf(70, 'public-comment-review-98')],
+        lists: { 'pulls:open': [pr(3)], 'reviews:3': [rv(31, email)] },
+      });
+      failingGet(f, serverError());
+      await sweep(f);
+      expect(created(f)).toEqual(['public-comment-review-31']);
+      expect(f.calls.delete.map((c) => c.comment_id)).toEqual([70]);
+      expect(f.logs.warning.some((m) => m.includes('PR #3') && m.includes('boom'))).toBe(true);
+      expect(f.logs.warning.some((m) => m.includes('メールアドレス'))).toBe(true);
+      expect(f.logs.failed).toEqual(['総ざらいに失敗した PR: #3']);
+    });
+
+    test('本文の検査の CLI が異常終了しても、レビューは検査する', async () => {
+      await withFormatCheck('exit 3', async () => {
+        const f = fakes({ lists: { 'pulls:open': [pr(3)], 'reviews:3': [rv(31, email)] } });
+        await sweep(f);
+        expect(created(f)).toEqual(['public-comment-review-31']);
+        expect(f.logs.failed).toEqual(['総ざらいに失敗した PR: #3']);
+      });
+    });
+
+    test('本文もレビューも失敗した PR は、1回だけ並べる', async () => {
+      const f = fakes({
+        lists: {
+          'pulls:open': [pr(3)],
+          'reviews:3': () => {
+            throw serverError();
+          },
+        },
+      });
+      failingGet(f, serverError());
+      await sweep(f);
+      expect(f.logs.failed).toEqual(['総ざらいに失敗した PR: #3']);
+    });
+
+    test('本文の取り直しがレート制限なら、レビューに進まずすぐ投げる', async () => {
+      const f = fakes({ lists: { 'pulls:open': [pr(3)] } });
+      const err = Object.assign(new Error('API rate limit exceeded'), { status: 403 });
+      failingGet(f, err);
+      await expect(sweep(f)).rejects.toBe(err);
+      expect(f.calls.paginated.map((c) => c.key)).not.toContain('reviews');
+    });
+
+    test('公開内容チェックの本文の検査にも cliTimeoutMs が効く', async () => {
+      // 下書きは書き方チェックを飛ばすので、時間切れになるのは公開内容チェックだけ
+      const f = fakes({ lists: { 'pulls:open': [pr(3, HEAD, 'open', { draft: true })] } });
+      await sweep(f, { cliTimeoutMs: 1 });
+      expect(created(f)).toEqual(['public-body']);
+      expect(f.logs.failed).toEqual(['検査が時間内に終わらなかった PR: #3']);
     });
   });
 
@@ -2292,7 +2594,45 @@ describe('中継の設定と caller の定数が一致する', () => {
   });
 
   test('中継が起きるイベントは caller が受け付けるものと同じ', () => {
-    for (const event of ['pull_request_review', 'pull_request_review_comment'])
-      expect(relayYml).toMatch(new RegExp(`^  ${event}:$`, 'm'));
+    const on = relayYml.slice(relayYml.indexOf('\non:\n'), relayYml.indexOf('\npermissions:'));
+    const events = [...on.matchAll(/^ {2}(\w+):$/gm)].map((m) => m[1]);
+    expect(events.sort()).toEqual([...caller.RELAY_EVENTS].sort());
+  });
+
+  test('PR 本文は編集と下書き解除でも中継し、中継は権限も checkout も持たない', () => {
+    expect(relayYml).toMatch(
+      /^ {2}pull_request:\n {4}types: \[opened, edited, reopened, ready_for_review\]$/m,
+    );
+    expect(relayYml).toMatch(/^permissions: \{\}$/m);
+    expect(relayYml).not.toContain('actions/checkout');
+  });
+
+  test('並行グループは中継元のイベントと head の sha で分ける', () => {
+    const group = checksYml.match(/^ {2}group: .+$/m)?.[0];
+    expect(group).toContain('github.event.workflow_run.event');
+    expect(group).toContain('github.event.workflow_run.head_sha');
+  });
+
+  test.each([
+    ['pull_request', 'Check PR text'],
+    ['pull_request_review', 'Check comment text'],
+  ])('%s の中継のジョブ名は %s', (event, name) => {
+    // この式で使う演算子は JavaScript と同じ意味なので、無いプロパティだけ許して評価する
+    const expr = checksYml
+      .match(/^ {4}name: \$\{\{ (.+) \}\}$/m)?.[1]
+      .replace(/github(\.\w+)+/g, (m) => m.replaceAll('.', '?.'));
+    const github = { event_name: 'workflow_run', event: { workflow_run: { event } } };
+    expect(new Function('github', `return ${expr};`)(github)).toBe(name);
+  });
+
+  test('text-checks の workflow は pull_request_target を使わない（既定で遮断され起動に失敗する）', () => {
+    const dirPath = path.join(ROOT, '.github/workflows');
+    const files = readdirSync(dirPath).filter((n) => n.startsWith('text-checks'));
+    expect(files.length).toBeGreaterThanOrEqual(2);
+    // 理由の説明には名前が出るので、注釈を除いた行だけを見る
+    for (const file of files)
+      expect(
+        readFileSync(path.join(dirPath, file), 'utf8').replace(/^\s*#.*$/gm, ''),
+      ).not.toContain('pull_request_target');
   });
 });

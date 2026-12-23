@@ -7,24 +7,27 @@ name: Text Checks
 # 見る場所:
 # - 結果を確かめる信頼できる手がかりは、元のコメントへのリンクつきの知らせのコメント。
 #   issue_comment・workflow_run・schedule の実行は PR の head ではなく既定ブランチに紐づくので、
-#   コメントごとのチェックの色は PR 上では当てにならない。毎時の総ざらいは、NG は警告、時間切れと失敗は赤にする（NG まで赤にすると直るまで赤くなり続けるため）。
+#   PR の本文もコメントも、チェックの色は PR 上では当てにならない。毎時の総ざらいは、NG は警告、時間切れと失敗は赤にする（NG まで赤にすると直るまで赤くなり続けるため）。
 # - コメントが NG のたびに知らせが1件ずつ増える（スパムは 1:1 で増える）。今の規模では許容し、直る・消えると知らせも消す。
 #
-# fork の PR のレビュー系イベントは信用できないので、text-checks-review-relay.yml が PR の番号だけを artifact で渡し、
-# ここの workflow_run（既定ブランチのコード・書き込み権限）が、その PR のレビューとレビューコメントを全部取り直して検査する。
+# pull_request_target は公開リポでは既定で遮断され、起動に失敗する（リポの設定は緩めない）。そのため PR の本文は中継と毎時の総ざらいで見る。
+# https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/
+# fork の PR のイベントは信用できないので、text-checks-review-relay.yml が PR の番号だけを artifact で渡し、
+# ここの workflow_run（既定ブランチのコード・書き込み権限）が PR を取り直して検査する。
+# 本文の編集なら今の本文を、レビュー系ならその PR のレビューとレビューコメント全部を見る。
 # マージ・クローズ済みの PR も、実行の head と sha が完全に一致すれば対象にする。
 # 中継は PR の作者が書き換えたり消したりでき、衝突や初回投稿者の承認待ちでそもそも動かないこともある。
 # その取りこぼしを拾うため、毎時と手動で、開いた PR と、最近（3時間以内）閉じた・レビューコメントが更新された PR をすべて総ざらいする（schedule / workflow_dispatch）。
+# 本文は、開いた PR は両方のチェック、最近（3時間以内）閉じた PR は公開内容チェックだけを掛ける（中継の承認前に閉じた PR を拾うため）。
+# それより前に閉じた PR の本文は見ない（マージ済みの古い PR に新しい知らせを付けないため）。
 # 限界: レビュー本文には、リポ全体を新しい順に引ける一覧が無い。そのため、古い閉じた PR のレビュー本文を後から編集しても、
 # PR の updated_at が動かない限り拾えない。古い閉じた PR のレビューコメントの削除も拾えない（残った知らせは次に触れた時に片づく）。
 # 総ざらいには持ち時間（約3分半）があり、1つの PR のコメントだけでそれを超えるときは、その PR の古い投稿が未確認のまま残りうる（実行は赤になる）。
-# 実行回数: レビュー系の1イベントにつき中継と検査の2回、総ざらいは1日24回。公開リポで標準の runner は無料。
-# pull_request_target でも PR 側のコードは取り出さない（checkout は既定ブランチのまま）。
+# 実行回数: PR の本文とレビュー系の1イベントにつき中継と検査の2回、総ざらいは1日24回。公開リポで標準の runner は無料。
+# PR 側のコードは取り出さない（checkout は既定ブランチのまま）。
 on:
   issues:
     types: [opened, edited, reopened]
-  pull_request_target:
-    types: [opened, edited, reopened, ready_for_review]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
@@ -44,16 +47,16 @@ permissions:
 # コメントの検査が本文の検査や別のコメントの検査を打ち切らないよう、イベント名とコメントの id まで含める。
 # 同じコメントの連続編集だけが古い実行を打ち切る。
 # workflow_run は PR の番号が分からないので、workflow の path・event・head のリポジトリ・ブランチ・sha ごとに分ける。同じコミットへの連続したレビューは新しい実行が古い実行を兼ねる（PR の全レビューを取り直すため）が、
-# 別のコミットの実行は打ち切らない。path と event を含めるのは、PR 側で同じ名前の別の workflow を作られても、本物の中継の実行を打ち切れないようにするため。
+# 別のコミットの実行は打ち切らない。本文の中継は event が違うので、レビュー系とは打ち切り合わない。path と event を含めるのは、PR 側で同じ名前の別の workflow を作られても、本物の中継の実行を打ち切れないようにするため。
 # 総ざらいは1つにまとめて積み上げない。接頭辞が違うので、他のグループ（番号が先頭）とは重ならない。
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'text-checks-sweep' || github.event_name == 'workflow_run' && format('text-checks-wr-{0}-{1}-{2}-{3}-{4}', github.event.workflow_run.path, github.event.workflow_run.event, github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch, github.event.workflow_run.head_sha || github.event.workflow_run.id) || format('text-checks-{0}-{1}-{2}', github.event.issue.number || github.event.pull_request.number, github.event_name, github.event.comment.id || 'body') }}
+  group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'text-checks-sweep' || github.event_name == 'workflow_run' && format('text-checks-wr-{0}-{1}-{2}-{3}-{4}', github.event.workflow_run.path, github.event.workflow_run.event, github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch, github.event.workflow_run.head_sha || github.event.workflow_run.id) || format('text-checks-{0}-{1}-{2}', github.event.issue.number, github.event_name, github.event.comment.id || 'body') }}
   cancel-in-progress: true
 
 jobs:
   check:
     # 本文とコメントを PR 上で見分けられるよう、名前を分ける。
-    name: ${{ (github.event_name == 'issues' || github.event_name == 'pull_request_target') && 'Check issue / PR text' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'Sweep PR reviews' || 'Check comment text' }}
+    name: ${{ github.event_name == 'issues' && 'Check issue text' || github.event.workflow_run.event == 'pull_request' && 'Check PR text' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'Sweep PR text' || 'Check comment text' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
