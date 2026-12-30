@@ -69,7 +69,7 @@ If you use a label trigger, remember to listen for PR `labeled` and usually `unl
 
 Prefer live GitHub validation when possible:
 
-- Trigger `workflow_dispatch` once only for side-effect-free workflows; never dispatch release, deployment, or write-back workflows for an audit
+- Trigger `workflow_dispatch` workflows once
 - Verify stale-run cancellation with two quick updates
 - Verify path-gating with an incremental ignored-only or workflow-only change on an existing branch
 - Confirm heavy jobs skip in the UI instead of assuming they would
