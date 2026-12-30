@@ -82,7 +82,7 @@ pnpm run lint:fix
 | **スタイリング** | Tailwind CSS 4 |
 | **フォーム** | React Hook Form + Zod |
 | **状態管理** | TanStack React Query |
-| **コード品質** | ESLint 9 + Prettier + Husky |
+| **コード品質** | Biome + oxlint + Husky |
 
 ## 定義
 

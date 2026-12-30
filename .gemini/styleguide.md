@@ -42,7 +42,7 @@ Desktop notification app for GitHub events. Built with Tauri (Rust + TypeScript/
 |---|---|
 | Framework | Tauri (Rust + TypeScript) |
 | Frontend | Vite + TypeScript |
-| Linter | Biome + ESLint |
+| Linter | Biome + oxlint |
 | Runtime | Node.js ≥25 (frontend) + Rust (backend) |
 
 ## Commands
@@ -51,7 +51,7 @@ Desktop notification app for GitHub events. Built with Tauri (Rust + TypeScript/
 pnpm install             # Install dependencies
 pnpm dev                 # Start Tauri dev server
 pnpm build               # Build Tauri desktop app
-pnpm lint                # Biome + ESLint lint
+pnpm lint                # Biome + oxlint lint
 pnpm lint:fix            # Auto-fix lint issues
 cargo build              # Build Rust backend
 cargo test               # Run Rust tests
@@ -61,7 +61,7 @@ cargo test               # Run Rust tests
 
 - Comments: Japanese, explain *why* only (not what)
 - Commit messages: English, Conventional Commits (`feat:`, `fix:`, `chore:`, etc.)
-- No `any` types / No `@ts-ignore` / No `eslint-disable` (fix root cause)
+- No `any` types / No `@ts-ignore` / No `oxlint-disable` / No `eslint-disable` (oxlint honors both; fix root cause)
 - `git reset --hard/--soft/--mixed` forbidden
 - `--no-verify` forbidden / `--force` forbidden (use `--force-with-lease` only)
 

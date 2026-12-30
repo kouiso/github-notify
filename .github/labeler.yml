@@ -57,7 +57,7 @@ tests:
 config:
   - changed-files:
       - any-glob-to-any-file:
-          - 'eslint.config.*'
+          - '.oxlintrc.json'
           - 'biome.json'
           - 'tsconfig*.json'
           - 'vite.config.ts'

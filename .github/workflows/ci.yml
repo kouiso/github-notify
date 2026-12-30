@@ -52,7 +52,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint (Biome + ESLint)
+      - name: Lint (Biome + oxlint)
         if: matrix.check-type == 'lint'
         run: bash scripts/ci.sh frontend-lint
 

@@ -82,7 +82,7 @@ describe('useSettings / SettingsProvider', () => {
 
     it('読み込み中は isLoading が true', () => {
       // 解決しない Promise で読み込み中状態を維持
-      // eslint-disable は使わず、空ブロックの代わりに noop 関数を渡す
+      // lint の無効化コメントは使わず、空ブロックの代わりに noop 関数を渡す
       mockGetAppSettings.mockReturnValue(
         new Promise((_resolve) => {
           /* 意図的に解決しない */

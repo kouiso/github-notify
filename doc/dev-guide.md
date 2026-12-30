@@ -8,10 +8,10 @@
 npm run dev              # Vite 開発サーバー起動（HMR 対応）
 npm run build            # TypeScript コンパイル + Vite ビルド
 npm run preview          # ビルド済みアプリをローカルプレビュー
-npm run lint             # ESLint + Prettier チェック
-npm run lint:fix         # ESLint 自動修正 + Prettier フォーマット
-npm run format           # Prettier フォーマットのみ
-npm run format:check     # Prettier フォーマットチェック
+npm run lint             # Biome + oxlint チェック
+npm run lint:fix         # Biome + oxlint 自動修正
+npm run format           # Biome フォーマットのみ
+npm run format:check     # Biome フォーマットチェック
 npm run tauri            # Tauri CLI プロキシ
 npm run tauri dev        # Tauri 開発モード起動
 npm run tauri build      # Tauri プロダクションビルド
@@ -106,9 +106,8 @@ Tauri の IPC（Inter-Process Communication）でフロントエンドとRustバ
 
 Husky + lint-staged で pre-commit フックを実行：
 
-- `*.{js,jsx,ts,tsx}` → ESLint 自動修正 + Prettier フォーマット
-- `*.{json,md,yml,yaml}` → Prettier フォーマット
-- `*.css` → Prettier フォーマット
+- `*.{js,jsx,ts,tsx}` → Biome 自動修正 + oxlint 自動修正
+- `*.{json,css}` → Biome 自動修正
 
 ## Debugger
 
