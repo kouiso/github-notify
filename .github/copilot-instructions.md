@@ -54,3 +54,15 @@ cargo test               # Run Rust tests
 
 - この repo のボードの設定は `.github/scrum-board.yml` にある
 - 手順は global skill `scrum-board` に従う
+
+## GitHub Actions の点検 skill
+
+`.claude/skills/github-actions-efficiency` と `.claude/skills/github-actions-hardening` は github/awesome-copilot の写しなので直接編集しない。食い違う時はこの節を優先する。
+
+- 点検で起動してよいのは、読むだけの workflow だけ。release・deploy・書き戻しのほか、Slack への投稿や Devin の起動がある物は起動しない。試しの push は点検用に作った枝だけで、`main` には push しない
+- 公開リポジトリの `pull_request_target` は 2026-12-02 から既定で遮断される。ラベル付けやコメントにも使わず、`text-checks.yml` と同じ中継と `workflow_run` の形にする
+- `workflow_run` で前の run の成果物を取る時は `run-id`・`github-token`・`actions: read` を付け、中身は信頼しない
+- `ci.yml` の matrix は別々の検査なので落とさない
+- 所要時間は対象の workflow を選び、job の開始と終了で測る
+- `github.ref` は `run:` に直接書かず `env:` で渡す
+- 途中で止められない workflow と、同じ ref で別の用件が動く workflow（`text-checks-review-relay.yml` など）には、一律のキャンセルも、`github.ref` だけの `concurrency` の組も当てない（`cancel-in-progress: false` でも、待ち中の実行は取り消される）。`paths` の例を使う時は lockfile を足す
