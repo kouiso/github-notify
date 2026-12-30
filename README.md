@@ -19,7 +19,7 @@ A desktop application for managing GitHub notifications, built with React and Ta
 | Frontend | React 19 + TypeScript 5.9 + Vite 7 + Tailwind CSS 4 |
 | Backend | Rust + Tauri 2 |
 | UI | shadcn/ui-style components + CVA + clsx + tailwind-merge |
-| Code Quality | Biome 2.3 + ESLint 9 + Husky |
+| Code Quality | Biome 2.3 + oxlint + Husky |
 | Test | Vitest 4 + @testing-library/react + cargo test |
 
 ## Quick Start (5 steps)
@@ -93,7 +93,7 @@ pnpm tauri dev
 ```bash
 pnpm run dev              # Frontend dev server only
 pnpm run build            # Production frontend build
-pnpm run lint             # Biome + ESLint check
+pnpm run lint             # Biome + oxlint check
 pnpm run typecheck        # TypeScript type check
 pnpm test                 # Run Vitest (405 tests)
 pnpm run test:coverage    # Coverage report (>80% all metrics)
