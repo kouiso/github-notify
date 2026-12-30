@@ -80,4 +80,4 @@ cargo test               # Run Rust tests
 - `ci.yml` の matrix は別々の検査なので落とさない
 - 所要時間は対象の workflow を選び、job の開始と終了で測る
 - `github.ref` は `run:` に直接書かず `env:` で渡す
-- 途中で止められない workflow と、同じ ref で別の用件が動く workflow（`text-checks-review-relay.yml` など）には、一律のキャンセルを当てない。`paths` の例を使う時は lockfile を足す
+- 途中で止められない workflow と、同じ ref で別の用件が動く workflow（`text-checks-review-relay.yml` など）には、一律のキャンセルも、`github.ref` だけの `concurrency` の組も当てない（`cancel-in-progress: false` でも、待ち中の実行は取り消される）。`paths` の例を使う時は lockfile を足す
