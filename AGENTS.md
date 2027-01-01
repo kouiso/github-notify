@@ -46,6 +46,15 @@ cargo test               # Run Rust tests
 - `git reset --hard/--soft/--mixed` forbidden
 - `--no-verify` forbidden / `--force` forbidden (use `--force-with-lease` only)
 
+## Review points
+
+- A new screen, message, limit, setting or check needs a source in the PR or issue: a person's request, a real failure, a written rule or a measured number. If there is none, ask to remove it.
+- For each changed behavior, test one case per input class and the four points around each limit. A test that still passes after reverting the change does not count.
+- Count only evidence (screenshots, videos, logs) taken on the current head.
+- Fix a problem this PR causes, or that belongs to its goal, in this PR. Do not move it to another issue.
+- Before reporting a finding, confirm that users can reach the affected screen or path.
+- When a change removes or replaces something, list every leftover (dead code, old docs, unused settings) with `git grep`.
+
 ## GitHub Project での作業管理
 
 - この repo のボードの設定は `.github/scrum-board.yml` にある
