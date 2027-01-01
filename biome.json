@@ -46,7 +46,8 @@
       "suspicious": {
         "noConsole": "error",
         "noDoubleEquals": "error",
-        "noExplicitAny": "warn",
+        "noExplicitAny": "error",
+        "noTsIgnore": "error",
         "noEmptyBlockStatements": "warn"
       },
       "complexity": {

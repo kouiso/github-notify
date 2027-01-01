@@ -42,7 +42,7 @@ cargo test               # Run Rust tests
 
 - Comments: Japanese, explain *why* only (not what)
 - Commit messages: English, Conventional Commits (`feat:`, `fix:`, `chore:`, etc.)
-- No `any` types / No `@ts-ignore` / No `oxlint-disable` / No `eslint-disable` (oxlint honors both; fix root cause)
+- No `oxlint-disable` / No `eslint-disable` (oxlint honors both; fix root cause)
 - `git reset --hard/--soft/--mixed` forbidden
 - `--no-verify` forbidden / `--force` forbidden (use `--force-with-lease` only)
 

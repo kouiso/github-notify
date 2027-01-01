@@ -72,7 +72,6 @@ github-notify/
   - ユーティリティファイルは camelCase で命名（`commands.ts`）
 
 - TypeScript
-  - `any` 型は完全禁止
   - `as` 型アサーションは `as const` を除き禁止
   - 型ユーティリティ（`Omit`, `Pick`, `Partial` 等）を積極活用
   - アロー関数をデフォルトとして使用
